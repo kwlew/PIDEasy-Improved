@@ -45,6 +45,10 @@ g++ -std=c++11 -O2 -Iextras/test -Isrc extras/test/benchmark.cpp src/PIDEasy.cpp
 
 Each row times three million samples from the same triangle wave and prints the final output. For a before/after comparison, compile this benchmark against each revision's matching header and implementation with the same compiler and flags. Alternate the two binaries across several runs and compare median times. The reported times apply to the host CPU.
 
+### Maze regressions
+
+The suite simulates clockwise and counterclockwise turns through north with 8/12 ms sampling jitter and deterministic sensor noise. It tests inferred and supplied angular rates against a first-order yaw model. Other checks cover interrupted settling, saturated wall corrections, tiny integral increments, invalid inputs and timing mode changes. The corridor simulation combines delayed wall offset and slope observations at 50–150 ms intervals with gyro feedback, an open junction, a heading disturbance and wall reacquisition. It runs both signs of initial displacement. The suite also compares exponential filtering with an analytic solution and verifies trapezoidal integration, coefficient changes, tracking and external mixer reports. These models are regression fixtures. Verify gains, sensor axes, latency and motor limits on your robot.
+
 ### Fake Arduino clock
 
 `Arduino.h` here is a **stub**, not the real Arduino core. The library only needs
@@ -87,7 +91,7 @@ If the library ever needs another Arduino symbol, add it to the stub.
 | `setTolerance` / `atSetpoint` | error band; settle time; leaving the band resets it; rate tolerance rejects a fast sweep; `reset()` clears it |
 | Feedforward / min output / ramp | `kF`·sp + `kS`·sign; not applied to `compute()`; minimum output lifts small outputs but not inside tolerance; ramp limits both directions and soft-starts after `reset()` |
 | Seconds / integral helpers | `computeSeconds`/`updateSeconds`; `dt <= 0` and NaN hold; `resetIntegral`; `setIntegral` with limits |
-| Derivative filter | fixed coefficient is loop-rate dependent (the bug); time constant is not; matches the analytic step response; mode switching both ways |
+| Derivative filter | short-interval precision, sample-rate sensitivity, analytic step response and mode switching |
 | Backwards compatibility | deprecated seconds overload (including `dt = 0` → 1 s), `computeMs`, constrain, sign-change damping, the misspelled `setSmoothingDerivate` alias, argument swapping |
 | API shape | getters callable through a `const` reference; `PID` aliases `PIDEasy` |
 

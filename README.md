@@ -15,10 +15,25 @@ A small PID library aimed at competition robots (RoboCup Junior, WRO, line follo
 - Motor deadband compensation (`setMinOutput`) and output ramp limiting (`setOutputRampRate`)
 - Saturation-aware anti-windup (conditional integration), integral limits in output units
 - Bumpless runtime gain changes (`setTunings`)
-- Loop-rate-independent derivative filtering
+- Time-based derivative filtering and optional measured gyro rate
 - NaN-safe: a sensor glitch (like a 0/0 line position) holds the output instead of breaking the controller
 - Per-term telemetry (`getP`/`getI`/`getD`/`getF`) for tuning over serial
 - Host regression suite and CI builds for Uno, Mega, Pico and ESP32
+
+## New control options
+
+The controller still defaults to rectangular integration and conditional anti-windup. The following settings are independent. Choose them per controller.
+
+| Goal | API |
+|---|---|
+| Keep a directed turn error and supply its signed derivative | `turn.computeWithErrorRate(errorDeg, -yawRateDegS)` for a fixed target |
+| Adapt the filter to jitter using an exponential response | `pid.setExponentialDerivative(0.075f)` |
+| Integrate the average of consecutive errors | `pid.setIntegrator(PIDEasy::Integrator::Trapezoidal)` |
+| Run at a guaranteed 10 ms sample period | `pid.setSamplePeriodUs(10000)`, then `pid.computeFixed(error)` |
+| Account for actuator clipping | `pid.setTrackingTimeConstant(tauSeconds)`, then `pid.trackAppliedOutput(applied)` after the mixer |
+| Detect held samples and inspect the requested output | `pid.sampleAccepted()` and `pid.getRawOutput()` |
+
+Fixed calls advance one period each time. Use measured timing for irregular sensor frames. See the [reference](LIBRARY_REFERENCE.md) for first-sample, filtering and tracking behavior. The [ByteVolta migration guide](MAIN_BVT_MIGRATION.md) covers directed turns, wall following and motor command units.
 
 ## 📥 Installation
 ### Arduino IDE (Manual Installation)
@@ -79,7 +94,21 @@ while (!turnPID.atSetpoint() && millis() - start < 3000) {
   drive(power, -power);
 }
 ```
-See `examples/gyroTurn`.
+See `examples/gyroTurn`. Settling starts at the first qualifying observation. Invalid readings and long internal timing gaps break the streak. When checking speed, a position-only turn needs a second reading to establish the first rate.
+
+#### Maze turns with an IMU
+
+If your BNO driver provides a fresh heading and matching heading rate, use one of these calls per sensor sample.
+
+```cpp
+float power = turnPID.updateWithRate(targetDeg, headingDeg, headingRateDegPerSec);
+// With sensor timestamps, use this instead:
+// float power = turnPID.updateWithRateUs(targetDeg, headingDeg, headingRateDegPerSec, elapsedUs);
+```
+
+Check that turning toward increasing headings produces a positive rate. Convert radians/s to degrees/s if needed. On ramps, verify that the reported rate tracks heading in your chosen frame. A body-axis gyro reading can differ from heading rate. The controller wraps the position error and uses the negative rate for D, including the first sample. Reset before each new turn.
+
+For wall following, update a separate lateral controller once per fresh distance sample. Use its bounded output in degrees to adjust the heading target, then run the heading controller on fresh IMU samples. Reset the lateral controller when changing wall references. Handle sensor timeouts in robot code because a held command can keep the robot moving.
 
 ### 5️⃣ Motor speed: feedforward and ramping
 ```cpp
@@ -91,12 +120,12 @@ See `examples/motorSpeedFeedforward` for how to measure `kF` and `kS`.
 
 ### 6️⃣ Derivative smoothing
 ```cpp
-myPID.setDerivativeTimeConstant(0.05); // seconds; the same smoothing at any loop rate
+myPID.setDerivativeTimeConstant(0.05); // seconds, adjusted using each sample interval
 ```
 The older `setSmoothingDerivative(0.8)` (alias `setSmoothingDerivate`) uses a fixed coefficient, so its effect changes with the loop period. To convert: `tau = sD / (1 - sD) * dt`, so `sD = 0.8` on a 20 ms loop becomes `tau = 0.08`.
 
 ### 7️⃣ Anti-windup
-Conditional integration is on by default: while the output is pinned at a limit, the integral stops charging up. This prevents the overshoot after a hard turn. To cap the I-term further, in output units:
+Conditional integration keeps the fraction of each step that fits before saturation and allows the integral to unwind. To cap the I-term further, in output units:
 ```cpp
 myPID.setIntegralLimit(-60.0, 60.0); // I contributes at most ±60
 ```

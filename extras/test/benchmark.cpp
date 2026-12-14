@@ -42,6 +42,14 @@ int main() {
   pid.setOutputRampRate(1000);
   measure("Heading update", pid, [](PIDEasy& p, float x) { p.updateMs(5, x, 10); });
 
+  pid.reset();
+  pid.setExponentialDerivative(0.02f);
+  pid.setIntegrator(PIDEasy::Integrator::Trapezoidal);
+  pid.setSamplePeriodUs(10000);
+  measure("Exponential dt", pid, [](PIDEasy& p, float x) { p.updateUs(5, x, 10000); });
+  pid.reset();
+  measure("Exponential fixed", pid, [](PIDEasy& p, float x) { p.updateFixed(5, x); });
+
   pi.reset();
   measure("Internally timed PI", pi, [](PIDEasy& p, float x) {
     advanceMicros(10000);

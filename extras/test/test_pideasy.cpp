@@ -401,6 +401,328 @@ static void test_continuous_input() {
   check("disableContinuousInput restores raw error", near(off.updateMs(10.0f, 350.0f, 10), -340.0f));
 }
 
+// Simple first-order yaw plant. Exercise the whole turn through north,
+// using both fresh rate feedback and position-only samples. The gains
+// and noise are test fixtures, not tuning recommendations.
+static void test_simulated_turns() {
+  section("Closed-loop maze turns");
+  for (int direction = -1; direction <= 1; direction += 2) {
+    for (int measured = 0; measured <= 1; ++measured) {
+      PID turn(4.0f, 0, 0.2f);
+      turn.setContinuousInput(0, 360);
+      turn.setDerivativeTimeConstant(0.02f);
+      turn.setConstrain(-150, 150);
+      turn.setTolerance(1, 5, 100);
+      double heading = -45.0 * direction, velocity = 0;
+      const float target = direction > 0 ? 45 : 315;
+      bool finished = false;
+      for (int n = 0; n < 400; ++n) {
+        const unsigned long dt = (n % 2) ? 12000 : 8000;
+        const float noise = (n % 3 - 1) * 0.03f;
+        const float angle = (float)std::fmod(heading + 360 + noise, 360.0);
+        const float command = measured
+            ? turn.updateWithRateUs(target, angle, (float)velocity + 5 * noise, dt)
+            : turn.updateUs(target, angle, dt);
+        if (!std::isfinite(command) || std::fabs(command) > 150) break;
+        if (turn.atSetpoint()) {
+          finished = std::fabs(heading - 45 * direction) <= 1 && std::fabs(velocity) <= 5;
+          break;
+        }
+        const double seconds = (n % 2) ? 0.008 : 0.012; // until next sample
+        const double next = command + (velocity - command) * std::exp(-seconds / 0.06);
+        heading += command * seconds + 0.06 * (velocity - next);
+        velocity = next;
+      }
+      check(measured ? "90 degree turn using gyro rate" : "90 degree turn using heading",
+            finished, direction > 0 ? "CW" : "CCW");
+    }
+  }
+}
+
+static void test_fixed_and_filters() {
+  section("Fixed period, exponential D and trapezoidal integration");
+  PID p(0, 0, 1);
+  check("unconfigured fixed loop holds", p.computeFixed(1) == 0 && !p.sampleAccepted());
+  p.setSamplePeriodUs(10000);
+  p.setExponentialDerivative(0.075f);
+  p.computeFixed(0);
+  for (int i = 1; i <= 20; ++i) p.computeFixed(i);
+  const double analytic = 100 * (1 - std::exp(-0.2 / 0.075));
+  check("fixed exact filter matches analytic ramp", near(p.getD(), analytic, 0.00005f));
+  p.reset();
+  p.updateUs(0, 0, 1);
+  p.updateUs(0, -5, 50000);
+  p.updateUs(0, -20, 150000);
+  check("jittered filter matches same analytic ramp", near(p.getD(), analytic, 0.00005f));
+  p.setSamplePeriodUs(50000);
+  p.reset();
+  p.updateWithRateFixed(0, 0, 0);
+  p.updateWithRateFixed(0, 10, -100);
+  check("period change refreshes measured-rate coefficient",
+        near(p.getD(), 100 * (1 - std::exp(-0.05 / 0.075))));
+  p.setDerivativeTimeConstant(0.05f);
+  p.reset();
+  p.updateFixed(0, 0);
+  p.updateFixed(0, 1);
+  check("switch to cached backward Euler", near(p.getD(), -10));
+  p.setSmoothingDerivative(0.25f);
+  p.updateFixed(0, 2);
+  check("switch to cached fixed smoothing", near(p.getD(), -17.5f));
+  p.setExponentialDerivative(0);
+  p.computeWithErrorRateFixed(181, -20);
+  check("direct error rate retains its sign", p.getD() == -20);
+  p.setTunings(1, 0, 1);
+  p.reset();
+  check("directed half turn preserves +181 branch",
+        p.computeWithErrorRate(181, -20) == 161 && p.wasResumed());
+  check("directed turn can also take timestamps",
+        p.computeWithErrorRateUs(-181, 20, 50000) == -161);
+  p.setSamplePeriodUs(0);
+  check("disabled fixed calls hold previous command",
+        p.updateFixed(0, 1) == -161 && !p.sampleAccepted());
+  p.reset();
+  p.setExponentialDerivative(10);
+  p.computeUs(0, 1);
+  p.computeUs(1, 1);
+  check("small dt/tau retains derivative input", near(p.getD(), 0.1f, 1e-6f));
+
+  PID i(0, 1, 0);
+  i.setSamplePeriodUs(10000);
+  i.setIntegrator(PID::Integrator::Trapezoidal);
+  i.computeFixed(0);
+  for (int n = 1; n <= 100; ++n) i.computeFixed(n);
+  check("linear ramp integrates to exact triangle area", near(i.getI(), 50));
+  i.setTunings(0, 2, 0);
+  check("retuning refreshes fixed integral gain", near(i.computeFixed(0), 51));
+  i.resetIntegral();
+  i.computeFixed(20);
+  check("first interval after reset uses current error", near(i.getI(), 0.4f));
+  i.computeFixed(NAN);
+  i.computeFixed(10);
+  check("invalid samples interrupt trapezoid history", near(i.getI(), 0.6f));
+  i.updateFixed(0, 0);
+  check("no trapezoid across a source switch", near(i.getI(), 0.6f));
+  i.setIntegrator(PID::Integrator::Rectangular);
+  i.computeFixed(10);
+  check("rectangular integration remains selectable", near(i.getI(), 0.8f));
+  i.setTolerance(12, -1, 100);
+  for (int n = 0; n < 10; ++n) i.computeFixed(1);
+  check("fixed settle timer waits for ten intervals", !i.atSetpoint());
+  i.computeFixed(1);
+  check("fixed settle timer completes exactly", i.atSetpoint());
+}
+
+static void test_tracking() {
+  section("Actuator tracking");
+  PID p(0, 1, 0);
+  p.setSamplePeriodUs(100000);
+  p.setOutputRampRate(10);
+  p.setTrackingTimeConstant(0.1f);
+  check("ramp holds first command", near(p.computeFixed(100), 1) &&
+        near(p.getRawOutput(), 10) && near(p.getI(), 10));
+  check("mixer replaces internal correction once", p.trackAppliedOutput(0.5f) &&
+        !p.trackAppliedOutput(0.25f));
+  p.setOutputRampRate(0);
+  check("tracking uses final residual exactly once",
+        near(p.computeFixed(0), 0.5f + 9.5f * std::exp(-1.0)));
+  p.computeUs(0, 0);
+  check("held calls cannot consume stale feedback", !p.sampleAccepted() &&
+        !p.trackAppliedOutput(0));
+  p.reset();
+  p.setConstrain(-5, 5);
+  p.computeMs(100, 100);
+  check("raw request remains available after saturation", near(p.getRawOutput(), 10) &&
+        near(p.getOutput(), 5));
+  p.computeMs(0, 100);
+  check("back-calculation includes internal limits", near(p.getI(), 5 + 5 * std::exp(-1.0)));
+  p.setTrackingTimeConstant(0);
+  p.reset();
+  p.computeFixed(100);
+  check("tracking off restores conditional mode", near(p.getI(), 5) &&
+        !p.trackAppliedOutput(1));
+  p.setTrackingTimeConstant(0.01f);
+  p.setOutputRampRate(10);
+  p.setConstrain(-255, 255);
+  p.reset();
+  for (int n = 0; n < 10; ++n) p.computeFixed(100);
+  check("ramp tracking prevents stored acceleration", near(p.computeFixed(0), 10, 0.001f));
+  p.resetIntegral();
+  check("reset discards pending tracking", !p.trackAppliedOutput(0));
+  p.setTunings(1, 0, 0);
+  p.computeFixed(1);
+  check("disabled integral cannot learn a tracking bias", !p.trackAppliedOutput(-3));
+}
+
+static void test_corridor() {
+  section("Delayed wall measurements, open junction and reacquisition");
+  // Linearized differential drive. x is lateral displacement in mm,
+  // yaw is in radians. The offset plus lookahead supplies the wall slope.
+  for (int side = -1; side <= 1; side += 2) {
+    PID wall(1.5f, 0.06f, 1.2f), bno(1.2f, 0, 0.9f);
+    wall.setConstrain(-110, 110);
+    wall.setIntegralLimit(-15, 15);
+    wall.setExponentialDerivative(0.075f);
+    wall.setIntegrator(PID::Integrator::Trapezoidal);
+    wall.setMaxDeltaTime(200);
+    bno.setDerivativeTimeConstant(0.075f);
+    double x = side * 25.0, yaw = 0, delayed = x, peak = 0;
+    float trim = 0;
+    bool bounded = true, reacquired = false;
+    setMillis(0);
+    for (int n = 0; n < 240; ++n) {
+      advanceMillis(50);
+      const bool visible = n < 50 || n >= 80;
+      const float gyro = bno.compute(float(-yaw * 57.29578)) * 13 / 110;
+      if (n == 50) { wall.reset(); trim = 0; }
+      if (n == 65) yaw += side * 0.06; // disturbance in the opening
+      if (visible && n % 5 != 1 && n % 5 != 2) {
+        trim = wall.compute(float(-delayed + 0.2 * (n % 3 - 1))) * 9 / 110;
+        if (n == 80) reacquired = wall.wasResumed() && wall.getD() == 0;
+      }
+      delayed = x + 125 * yaw; // one frame of sensor latency
+      const double steering = visible ? 0.85 * trim + 0.15 * gyro : gyro;
+      yaw += 0.05 * steering * 0.18;
+      x += 0.05 * 180 * yaw;
+      peak = std::fmax(peak, std::fabs(x));
+      bounded = bounded && std::isfinite(x) && std::fabs(wall.getI()) <= 15;
+    }
+    check("wall returns without D kick", reacquired);
+    check("corridor recovery stays bounded and recentres",
+          bounded && peak < 40 && std::fabs(x) < 3 && std::fabs(yaw) < 0.02);
+  }
+  setMillis(0);
+}
+
+static void test_maze_control() {
+  section("Maze heading, rate feedback and wall following");
+
+  PID turn(2, 0, 0.5f);
+  turn.setContinuousInput(0, 360);
+  turn.setTolerance(2, 10, 100);
+  turn.setDerivativeTimeConstant(0.02f);
+  turn.updateWithRateUs(1, 359, 400, 10000);
+  check("heading wraps but rate does not", turn.getP() == 4 && turn.getD() == -200);
+  turn.updateWithRateUs(1, 0, 100, 10000);
+  check("rate is filtered once, with no position spike", near(turn.getD(), -150));
+  turn.updateWithRateUs(90, 0, 300, 10000);
+  check("target step does not kick measured D", near(turn.getD(), -150));
+  turn.updateUs(90, 0, 10000);
+  check("switch back to position primes D", turn.getD() == 0);
+  turn.updateWithRateUs(0, 0, -40, 10000);
+  check("switch to rate uses fresh sensor immediately", turn.getD() == 20);
+  const float held = turn.getOutput();
+  check("zero time holds measured rate", turn.updateWithRateUs(0, 0, 20, 0) == held);
+
+  PID bno;
+  bno.setTolerance(1, 5, 100);
+  setMicros(UINT32_MAX - 50000);
+  bno.updateWithRate(0, 0, 20);
+  advanceMillis(150);
+  bno.updateWithRate(0, 0, 0);
+  check("no credit for preceding fast turn, even with kd=0", !bno.atSetpoint());
+  for (int i = 0; i < 49; ++i) {
+    advanceMicros(2000);
+    bno.updateWithRate(0, 0, 0);
+  }
+  check("98 ms is too short", !bno.atSetpoint());
+  advanceMicros(2000);
+  bno.updateWithRate(0, 0, 0);
+  check("100 ms exactly at 500 Hz", bno.atSetpoint());
+  bno.updateWithRate(0, 0, NAN);
+  check("missing rate breaks settling", !bno.atSetpoint());
+  advanceMillis(120);
+  bno.updateWithRate(0, 0, 0);
+  check("first good sample restarts settling", !bno.atSetpoint());
+  advanceMillis(100);
+  bno.updateWithRate(0, 0, 0);
+  check("settles again after fresh data", bno.atSetpoint());
+  advanceMillis(501);
+  bno.updateWithRate(0, 0, 0);
+  check("gap invalidates a completed turn", !bno.atSetpoint());
+
+  PID heading;
+  heading.setTolerance(1, 5, 0);
+  heading.updateUs(90, 90, 10000);
+  check("first inferred rate is unknown", !heading.atSetpoint());
+  heading.updateUs(90, 90, 10000);
+  check("second stationary reading confirms rate", heading.atSetpoint());
+  heading.updateUs(90, NAN, 10000);
+  check("missing heading breaks settling", !heading.atSetpoint());
+
+  PID wall(0, 10, 0);
+  wall.setConstrain(-100, 100);
+  for (int ms = 1; ms <= 100; ms *= 10) {
+    wall.reset();
+    for (int t = 0; t < 1000; t += ms) wall.computeMs(60, ms);
+    check("positive saturation uses all headroom", wall.getI() == 100);
+    for (int t = 0; t < 1000; t += ms) wall.computeMs(-60, ms);
+    check("negative saturation uses all headroom", wall.getI() == -100);
+  }
+  wall.setTunings(2, 10, 0);
+  wall.reset();
+  wall.computeMs(60, 100);
+  check("P saturation creates no opposing integral", wall.getI() == 0);
+  wall.computeMs(40, 100);
+  check("partial step accounts for P", wall.getI() == 20);
+  wall.setTunings(2, -1, 0);
+  wall.computeMs(60, 100);
+  check("negative ki unwinds even while saturated", near(wall.getI(), 14));
+  wall.setConditionalIntegration(false);
+  wall.computeMs(-60, 100);
+  check("disabled anti-windup retains full step", near(wall.getI(), 20));
+
+  PID slow;
+  slow.setTolerance(1, -1, 5000000);
+  slow.computeSeconds(0, 1);
+  slow.computeSeconds(0, 4999);
+  check("long settle interval exceeds a 32-bit microsecond clock", !slow.atSetpoint());
+  slow.computeSeconds(0, 1);
+  check("long settle interval completes", slow.atSetpoint());
+
+  PID mixed(0, 1, 0);
+  mixed.compute(100);
+  advanceMillis(10);
+  mixed.computeMs(100, 10);
+  advanceMillis(10);
+  mixed.compute(100);
+  check("return to internal timing primes clock", mixed.wasResumed() && near(mixed.getI(), 1));
+  advanceMillis(10);
+  check("no duplicated time after re-priming", near(mixed.compute(100), 2));
+  setMillis(0);
+}
+
+static void test_precision() {
+  section("Numerical precision and recovery");
+  PID p(0, 0.01f, 0);
+  p.setIntegral(200);
+  for (int n = 0; n < 100000; ++n) p.computeUs(0.1f, 1000);
+  check("sub-ULP wall trim survives accumulation", near(p.getI(), 200.1f, 0.000016f));
+  p.resetIntegral();
+  check("reset clears rounding residue", p.computeUs(0, 1000) == 0);
+  p.setIntegral(200);
+  p.computeUs(0.1f, 1000);
+  p.setIntegral(0);
+  check("preload clears rounding residue", p.computeUs(0, 1000) == 0);
+
+  PID d(0, 0, 1);
+  d.setDerivativeTimeConstant(0.02f);
+  d.computeUs(0, 1);
+  d.computeUs(1, 1);
+  check("short dt agrees with double backward Euler", near(d.getD(), (float)(1.0 / 0.020001), 1e-5f));
+  d.setDerivativeTimeConstant(NAN);
+  d.computeUs(1, 10000);
+  check("invalid tau preserves filter", near(d.getD(), (float)(1.0 / 0.020001 * 2 / 3)));
+  PID guarded(1, 1, 1);
+  guarded.setTunings(10, NAN, 0);
+  check("invalid tuning leaves all gains unchanged", guarded.getKp() == 1 &&
+        guarded.getKi() == 1 && guarded.getKd() == 1);
+  guarded.computeUs(1, 1000);
+  const float before = guarded.getOutput();
+  guarded.computeUs(std::numeric_limits<float>::max(), 1);
+  check("overflow holds output and state", guarded.getOutput() == before &&
+        near(guarded.computeUs(1, 1000), 1.002f));
+}
+
 static void test_tolerance() {
   section("setTolerance / atSetpoint");
 
@@ -409,7 +731,7 @@ static void test_tolerance() {
   p.setTolerance(2.0f, -1.0f, 100);
   p.updateMs(90.0f, 80.0f, 10);
   check("outside the error band", !p.atSetpoint());
-  for (int i = 0; i < 9; i++) p.updateMs(90.0f, 89.0f, 10);   // 90 ms inside
+  for (int i = 0; i < 10; i++) p.updateMs(90.0f, 89.0f, 10);  // 90 ms since entry
   check("inside but not settled long enough", !p.atSetpoint());
   p.updateMs(90.0f, 89.0f, 10);                               // 100 ms
   check("settled after settleMs", p.atSetpoint());
@@ -587,7 +909,7 @@ static void test_derivative_filter() {
         fabsf(fixed_fast - fixed_slow) > 0.3f * fixed_fast, buf);
 
   snprintf(buf, sizeof buf, "(%.1f vs %.1f)", tau_fast, tau_slow);
-  check("time constant is loop-rate independent",
+  check("time constant reduces loop-rate dependence",
         fabsf(tau_fast - tau_slow) < 0.10f * tau_fast, buf);
 
   // Both should approach the analytic 1 - exp(-t/tau) = 86.5% of the ramp rate.
@@ -698,6 +1020,12 @@ int main() {
   test_update();
   test_continuous_input();
   test_tolerance();
+  test_maze_control();
+  test_fixed_and_filters();
+  test_tracking();
+  test_corridor();
+  test_simulated_turns();
+  test_precision();
   test_feedforward_and_shaping();
   test_seconds_and_integral_helpers();
   test_derivative_filter();
